@@ -2,19 +2,30 @@
 
 `com.azure.azurecortex.example.spider.CortexSpiderEntity` is the third bundled example, alongside the melee zombie
 ([[Full Example Walkthrough]]) and the ranged skeleton
-([[Ranged Example Walkthrough (Skeleton)|Ranged-Example-Walkthrough-Skeleton]]). It shows the same GOAP/behavior-tree
-shape as those two, combined with the wall/ceiling-crawling movement model from [[Wall Crawling]], and, unlike the
-other two examples, it introduces one new piece of framework code: `CrawlToDestinationAction`, in
-`com.azure.azurecortex.action.movement`, alongside the example itself.
+([[Ranged Example Walkthrough (Skeleton)|Ranged-Example-Walkthrough-Skeleton]]). It uses the same GOAP/behavior-tree
+shape as those examples, but swaps in AzureCortex's crawl-aware navigation for live-target pursuit.
 
-## The interesting design point
+The important architectural point is still the same: **wall crawling belongs mostly to the navigation/execution layer,
+not the decision layer**. The planner can still think in terms of `WANDER`, `INVESTIGATE`, and `HUNT_TARGET`; only the
+movement branch that actually needs to climb has to care about crawl traversal.
 
-The goal enum, planner, and most of the behavior tree for `CortexSpiderEntity` are **structurally identical** to the
-skeleton's. That's deliberate: wall-crawling is a **navigation-layer capability**, not a decision-layer one. Nothing
-about GOAP or the behavior tree needs to know or care that this creature can climb, the only things that change are
-which `Pathfinder` a movement action is given and how that action actually applies velocity to the entity.
+## What changed in the current example
 
-## 1. The goal-type enum
+The current 1.21.1 example differs from the original walkthrough in a few important ways:
+
+- The spider now targets players and iron golems only under vanilla-like dark/night conditions.
+- `CrawlToDestinationAction` now handles both crawl movement and ordinary ground movement itself.
+- Ground movement gets explicit low-step jumping instead of relying only on passive step height.
+- Crawl routing can fall back to ordinary `AStarPathfinder` when the ground route is better.
+- The crawl action turns the mob toward its horizontal movement direction.
+- The crawl search accepts vertical/ceiling cling surfaces more consistently and has a larger search budget.
+- The example spider has `STEP_HEIGHT = 1.5F` / `maxUpStep() = 1.5F`.
+- The old custom `travel(Vec3)` override was removed from `CortexSpiderEntity`.
+- The example's crawl chase is intentionally slower and much quicker to declare itself stuck/repath.
+
+## 1. The goal type
+
+The goal enum is deliberately ordinary:
 
 ```java
 public enum CortexSpiderGoal implements Goal {
@@ -30,214 +41,242 @@ public enum CortexSpiderGoal implements Goal {
 }
 ```
 
+Nothing about this enum says "crawler" because crawling is not a planning concern. A crawler still wants to wander,
+investigate, or hunt just like a ground mob.
+
 ## 2. The goal planner
 
-Identical in shape to `CortexSkeletonGoalPlanner`, hunt a live target, otherwise investigate a recent sighting,
-otherwise wander, with the usual `GoalFailureCooldowns`/`PlanFeedback` handling. See [[GOAP Planning]] for what each
-piece does; there is nothing spider-specific in this class at all.
+`CortexSpiderGoalPlanner` remains structurally similar to `CortexSkeletonGoalPlanner`:
 
-## 3. The behavior tree
+1. Hunt a valid live target.
+2. Otherwise investigate a recent sighting.
+3. Otherwise wander.
+
+It also uses the same `GoalFailureCooldowns` / `PlanFeedback` flow as the other examples so repeated `FAILED_STUCK` or
+`FAILED_NO_PATH` results can temporarily reduce the desirability of immediately retrying the same plan.
+
+See [[GOAP Planning]] for the planner mechanics.
+
+## 3. Vanilla-like nighttime targeting
+
+The current spider example no longer uses the broad `players().or(ironGolems())` predicate. Its sensor is built from
+the nighttime-aware helpers:
 
 ```java
-public final class CortexSpiderTree {
+var validity = VanillaTargetPredicates.onlyPlayersAtNight()
+    .or(VanillaTargetPredicates.onlyGolemsAtNight());
+```
 
-    public static BehaviorNode<CortexSpiderEntity, CortexSpiderGoal> create() {
-        var idle = new IdleAction<CortexSpiderEntity, CortexSpiderGoal>();
-        var wander = new WanderAction<CortexSpiderEntity, CortexSpiderGoal>(1.0D, 10.0D, 100);
+`onlyPlayersAtNight()` also rejects dead, creative, and spectator players. This keeps the example closer to vanilla
+spider behavior without changing the planner itself: when no valid target is sensed, the normal investigate/wander
+branches continue to work.
 
-        var investigate = new InvestigateLastSeenTargetAction<CortexSpiderEntity, CortexSpiderGoal>(
-            AStarPathfinder.INSTANCE, 1.0D, 2, 60, 100, 60, 0.02D, 2.0D, 8.0D,
-            SpiderTraversalPredicates::standableForCrawler);
+## 4. The behavior tree
 
-        var hunt = getHunt();
+The high-level tree still looks like the other bundled examples:
 
-        return PrioritySelector.of(
-            new ActionNode<>(idle, 0),
-            new Condition<>((agent, bb, cd) -> bb.get(CommonBlackboardKeys.ACTIVE_GOAL_TYPE)
-                == CortexSpiderGoal.WANDER, new ActionNode<>(wander, 5)),
-            new Condition<>((agent, bb, cd) -> bb.get(CommonBlackboardKeys.ACTIVE_GOAL_TYPE)
-                == CortexSpiderGoal.INVESTIGATE, new ActionNode<>(investigate, 8)),
-            hunt
-        );
-    }
+```java
+return PrioritySelector.of(
+    new ActionNode<>(idle, 0),
+    new Condition<>(
+        (agent, bb, cd) -> bb.get(CommonBlackboardKeys.ACTIVE_GOAL_TYPE) == CortexSpiderGoal.WANDER,
+        new ActionNode<>(wander, 5)
+    ),
+    new Condition<>(
+        (agent, bb, cd) -> bb.get(CommonBlackboardKeys.ACTIVE_GOAL_TYPE) == CortexSpiderGoal.INVESTIGATE,
+        new ActionNode<>(investigate, 8)
+    ),
+    hunt
+);
+```
 
-    private static HuntTargetNode<CortexSpiderEntity, CortexSpiderGoal> getHunt() {
-        var melee = new AttackProfile<CortexSpiderEntity, CortexSpiderGoal>(
-            "melee",
-            new TimedAttackAction<>("spider_melee", 4, 2.0D, "spider_melee_cooldown", 15),
-            "spider_melee_cooldown", 0.0D, 2.0D, 20);
+`WANDER` and `INVESTIGATE` stay on the ordinary navigation path. `HUNT_TARGET` is the branch that uses the dedicated
+crawl action.
 
-        // The climbing branch: CrawlToDestinationAction + CrawlTraversalEvaluator, not the ordinary
-        // MoveToDestinationAction + AStarPathfinder pairing used everywhere else in the bundled examples.
-        var chase = new CrawlToDestinationAction<CortexSpiderEntity, CortexSpiderGoal>(
-            CrawlTraversalEvaluator.INSTANCE, 1.1D, 1, 10, 60);
+### Investigate uses crawler-aware destination validation
 
-        return new HuntTargetNode<>(CortexSpiderGoal.HUNT_TARGET, chase, List.of(melee));
-    }
+`InvestigateLastSeenTargetAction` still uses `AStarPathfinder.INSTANCE`, but the spider supplies:
+
+```java
+SpiderTraversalPredicates::standableForCrawler
+```
+
+That does not magically make the investigate action climb. It simply avoids rejecting wall/ceiling-adjacent search
+positions too early. The actual climb-capable execution remains scoped to the chase action.
+
+## 5. The hunt branch
+
+The spider has one melee attack profile and a crawl-aware chase action:
+
+```java
+var chase = new CrawlToDestinationAction<CortexSpiderEntity, CortexSpiderGoal>(
+    CrawlTraversalEvaluator.INSTANCE,
+    0.35D,
+    1,
+    10,
+    5
+);
+```
+
+Those values currently mean:
+
+- speed cap: `0.35D`
+- arrival radius: `1`
+- minimum repath interval: `10` ticks
+- stuck timeout: `5` ticks
+
+That short stuck timeout is intentional in the current example: if the direct execution stalls, the action fails fast
+so the planner/pathing flow can recover instead of leaving the spider pushing into a bad waypoint for several seconds.
+
+## 6. `CrawlToDestinationAction` is now hybrid movement
+
+The original version of this action was mostly "follow every crawl waypoint directly." The current version is more
+practical: it still follows the AzureCortex path waypoint-by-waypoint, but chooses the movement mode for each waypoint.
+
+Each tick it determines whether the current waypoint is genuinely crawl-related using the crawl/traversal helpers. If
+it is, and the agent can wall-crawl, the action enables crawling and uses `computeWallCrawlVelocity(...)`. Otherwise it
+uses its own ground-velocity path.
+
+Conceptually:
+
+```java
+var velocity = wallCrawling
+    ? NavigationQueries.computeWallCrawlVelocity(agent, waypointCenter, speed)
+    : computeGroundVelocity(agent, waypointCenter, speed);
+```
+
+The action then writes that velocity directly, marks the entity as having an impulse, and turns the mob toward its
+horizontal movement direction.
+
+### Facing follows movement
+
+Because this action bypasses vanilla `MoveControl`, vanilla does not automatically rotate the mob toward the direction
+it is moving. `faceMovementDirection(...)` now updates body/head yaw from the horizontal velocity so a crawler no
+longer moves sideways or backwards while pursuing a target.
+
+Purely vertical movement keeps the previous heading because there is no meaningful horizontal direction to face.
+
+## 7. Ground fallback and low-step recovery
+
+Crawl-aware A* is necessarily more expensive and has different costs from ordinary ground pathing. Uneven ground,
+hills, roots, and other mundane terrain can sometimes produce a weaker partial crawl path even though a plain walking
+route would work well.
+
+For that reason, repathing now follows this pattern:
+
+1. Try `CrawlTraversalEvaluator` first, because only it can discover wall/ceiling routes.
+2. If that route is empty or ends too far from the destination, try `AStarPathfinder.INSTANCE`.
+3. Keep the ground path when it reaches closer to the destination than the crawl path.
+
+This makes the action a crawl-first **hybrid** rather than a crawler that insists on treating every trip like a wall
+traversal problem.
+
+### Explicit one-block jumping
+
+On ordinary ground waypoints, the action also detects a low obstruction immediately ahead. If the block at foot level
+is solid while the space above it is clear enough to step onto, the action supplies a jump impulse instead of waiting
+for a stuck timeout.
+
+The test accounts for the mob's width rather than probing only a single center point. That matters for the spider's
+wide body: one side can be obstructed even when a narrow center-line probe looks clear.
+
+## 8. Crawl traversal improvements
+
+The current crawl implementation also includes supporting pathfinding fixes:
+
+- cling-surface checks include `UP`, improving ceiling/contact handling;
+- crawl search budget was increased;
+- partial-path selection is no longer rejected merely because the goal is vertically separated;
+- climb-neighbor generation was adjusted to make crawl routes less likely to terminate early;
+- ordinary A* received the same partial-path relaxation so the fallback can still return its best useful partial path.
+
+These are pathfinding-layer changes; no special GOAP states are needed to benefit from them.
+
+## 9. The entity
+
+`CortexSpiderEntity` extends vanilla `Spider` primarily so the example can reuse vanilla's dimensions, attributes,
+renderer/model/texture, and other normal spider bookkeeping while replacing its decision-making AI.
+
+It implements:
+
+- `CrawlCapability`, backed by a `CrawlState`
+- `MovementCapability`, for custom passable-solid/hazard rules
+
+The example treats cobwebs as passable-solid and lava as a hazard fluid.
+
+### Step height
+
+The current example raises step height:
+
+```java
+public static AttributeSupplier.Builder createAttributes() {
+    return Spider.createAttributes().add(Attributes.STEP_HEIGHT, 1.5F);
+}
+
+@Override
+public float maxUpStep() {
+    return 1.5F;
 }
 ```
 
-### Why `WANDER`/`INVESTIGATE` stay on the ordinary pathfinder
+This helps ordinary terrain traversal, while the action's explicit low-step jump handles the cases where manually
+applied velocity prevents vanilla step assist from being sufficient on its own.
 
-`WanderAction` and `InvestigateLastSeenTargetAction` both ultimately hand off to the agent's vanilla
-`PathNavigation`, the former drives it directly, the latter (like `MoveToDestinationAction`) computes a full route
-with whatever `Pathfinder` it's given but then hands only the *final waypoint* to
-`agent.getNavigation().moveTo(...)`, letting vanilla's own ground-only node evaluator re-solve getting there. That's
-fine for an ordinary destination, but not something that reliably reaches a point stuck to a wall or ceiling. Rather
-than fight that inside two actions that are shared with every other example, `HUNT_TARGET`'s chase action is where
-this example actually solves the problem, see below. (If you want investigate/wander to climb too, the same
-`CrawlToDestinationAction` class works for any action slot that reads `CommonBlackboardKeys.DESTINATION`.)
+### No custom `travel(Vec3)` override anymore
 
-Note also that `InvestigateLastSeenTargetAction` validates its extrapolated search point against a pluggable
-`standableFactory` (a `Function<Level, Predicate<BlockPos>>`) rather than a hardcoded predicate, it defaults to
-`TargetPrediction::standableIn` (the ground-mob check) when omitted, exactly as it did before this parameter existed,
-so the zombie and skeleton examples pass none and are unaffected. This example passes
-`SpiderTraversalPredicates::standableForCrawler` instead, so a sighting last seen on a wall or ceiling isn't wrongly
-rejected as a candidate, even though this branch still routes through the ordinary ground pathfinder. That pairing
-is intentional, not an oversight: `standableForCrawler` only ever *widens* which points are accepted (every
-ground-standable point is still accepted, since "solid neighbor below" is one of the six directions it checks), so it
-can't make a previously-reachable point unreachable, it just stops rejecting wall/ceiling points outright before the
-pathfinder even gets a chance to fail on them naturally.
+Older versions of this walkthrough required `CortexSpiderEntity#travel(Vec3)` to special-case wall crawling and apply
+`getDeltaMovement()` directly. The current example no longer contains that override.
 
-## 4. `CrawlToDestinationAction`: the new action that actually climbs
+Do **not** copy the old `travel(Vec3)` block from older versions of this wiki page into the current example. Movement
+execution is now handled by the updated crawl action/controller flow instead.
 
-This is the one genuinely new piece of framework code this example adds, in
-`com.azure.azurecortex.action.movement.CrawlToDestinationAction`. Unlike `MoveToDestinationAction`, it walks the
-**entire** `CrawlTraversalEvaluator` path one waypoint at a time instead of handing only the last point to vanilla
-navigation:
+### Tick integration
 
-- Each tick, it checks whether the *current* waypoint is a climb/tunnel/shaft node (via
-  `CollisionQueries.isSafeClimbNode`, `CrawlTraversalEvaluator.tunnelCanStandAt`,
-  `CrawlTraversalEvaluator.verticalShaftCanCrawlAt`) and toggles `CrawlController.setWallCrawling(agent, ...)`
-  accordingly.
-- It computes a direct velocity toward that waypoint via `NavigationQueries.computeWallCrawlVelocity` and sets it with
-  `agent.setDeltaMovement(...)`, bypassing vanilla's `MoveControl`/`PathNavigation` entirely.
-- It advances to the next waypoint once close enough, and reports `FAILED_STUCK`/`FAILED_NO_PATH` the same way
-  `MoveToDestinationAction` does when progress stalls.
-
-See the class's own Javadoc (reproduced in source) for the full reasoning. It's written generically, nothing about
-it is spider-specific, so it's usable for any `CrawlCapability`-implementing entity's chase/approach action.
-
-## 5. The entity
-
-`CortexSpiderEntity` extends vanilla `Spider` (not `Monster`), deliberately, for two reasons: it inherits `Spider`'s
-correct 1.4×0.9 bounding box and tuned attributes, and, more importantly, both platform client mods
-(`AzureCortexClientMod` for Fabric, `AzureCortexNeoForgeClientMod` for NeoForge) register vanilla's own
-`SpiderRenderer` for it, a renderer that's generic over `T extends Spider`, so the example renders with vanilla's
-spider model and texture with **no new art assets needed**. `registerGoals()` still strips out every one of vanilla
-`Spider`'s own AI goals in favor of the AzureCortex runtime, exactly as the zombie/skeleton examples do to their own
-vanilla base classes.
+The entity still updates crawl state/controller state around the AzureCortex runtime:
 
 ```java
-public class CortexSpiderEntity extends Spider implements CrawlCapability, MovementCapability {
+crawlState.tick();
+CrawlController.updateWallCrawlingPhysics(this);
 
-    // ... SynchedEntityData accessors for isCrawling / crawl-forward / crawl-up / crawl-dist ...
-
-    private final CrawlState crawlState = new CrawlState(this, IS_CRAWLING, /* ... */);
-    private final CortexRuntime<CortexSpiderEntity, CortexSpiderGoal> runtime;
-    private final CortexSpiderGoalPlanner goalPlanner = new CortexSpiderGoalPlanner();
-
-    public CortexSpiderEntity(EntityType<? extends Spider> entityType, Level level) {
-        super(entityType, level);
-        var validity = VanillaTargetPredicates.players().or(VanillaTargetPredicates.ironGolems());
-        var targetSensor = new TargetSensor<CortexSpiderEntity>(
-            TargetSensor.nearestMatching(20.0D, validity), 10, TargetSensor.lineOfSight());
-        this.runtime = new CortexRuntime<>(this, targetSensor, CortexSpiderTree.create());
-        this.runtime.addPeriodicHook("spider_sync_chase_destination", 5, (agent, blackboard) -> {
-            var goalType = blackboard.get(CommonBlackboardKeys.ACTIVE_GOAL_TYPE);
-            var target = blackboard.get(CommonBlackboardKeys.TARGET);
-            if (goalType == CortexSpiderGoal.HUNT_TARGET && target != null) {
-                blackboard.set(CommonBlackboardKeys.DESTINATION, target.blockPosition());
-            }
-        });
-    }
-
-    // CrawlCapability: every method delegates straight through to `crawlState`.
-
-    // MovementCapability: cobwebs are passable-solid; lava is a hazard fluid.
-
-    @Override
-    protected void registerGoals() {
-        this.goalSelector.addGoal(0, new FloatGoal(this));
-        this.goalSelector.addGoal(1, new LookAtPlayerGoal(this, Player.class, 8.0F));
-        this.goalSelector.addGoal(2, new RandomLookAroundGoal(this));
-    }
-
-    @Override
-    public void travel(Vec3 travelVector) {
-        if (CrawlController.isWallCrawling(this)) {
-            move(MoverType.SELF, getDeltaMovement());
-            setDeltaMovement(getDeltaMovement().scale(0.6D));
-        } else {
-            super.travel(travelVector);
-        }
-    }
-
-    @Override
-    public void tick() {
-        super.tick();
-        crawlState.tick();
-        CrawlController.updateWallCrawlingPhysics(this);
-        if (!this.level().isClientSide() && this.isAlive() && !this.isNoAi()) {
-            tickGoalPlanner();
-            runtime.tick();
-            CrawlController.updateCrawlOrientation(this, getDeltaMovement());
-        }
-    }
-
-    // tickGoalPlanner(), identical shape to the zombie/skeleton examples.
+if (!level().isClientSide() && isAlive() && !isNoAi()) {
+    tickGoalPlanner();
+    runtime.tick();
+    CrawlController.updateCrawlOrientation(this, getDeltaMovement());
 }
 ```
 
-### The one piece that's genuinely new: `travel(Vec3)`
+The periodic hook keeps `DESTINATION` synchronized with the current live target while `HUNT_TARGET` is active.
 
-`CrawlController.updateWallCrawlingPhysics(mob)` (called every tick above) suppresses gravity while crawling, but
-does not by itself change how the entity's velocity gets applied to its position, that's still vanilla
-`LivingEntity.travel()`, which is built around ordinary ground gravity and friction. The `travel(Vec3)` override
-above is what makes the velocity `CrawlToDestinationAction` sets each tick actually move the entity along a wall or
-ceiling: while `CrawlController.isWallCrawling(this)` is true, it skips vanilla's gravity-based travel entirely and
-applies `getDeltaMovement()` directly via `move(MoverType.SELF, ...)`, the same general pattern vanilla itself uses
-for flying mobs (`FlyingMob#travel`), applied here to crawling instead of flight. The `0.6` friction-scale factor is
-a reasonable starting point, not a tuned constant; adjust it (and `CrawlToDestinationAction`'s `speed` parameter) to
-taste once you can see it in-game.
+## 10. Registration
 
-## Registration
+Registration follows the same pattern as the zombie/skeleton examples:
 
-Wiring a new example entity into the mod touches a few more files beyond the four above, all following the exact
-pattern the zombie/skeleton examples already use:
+- register the entity type and spawn egg;
+- register `CortexSpiderEntity.createAttributes()`;
+- use ordinary ground spawn placement rules;
+- add the spawn egg to the desired creative tab;
+- register vanilla `SpiderRenderer::new` on the client;
+- provide the language and spawn-egg model resources.
 
-- **`ExampleRegistry`**, registers the `EntityType` and spawn egg. Because a spider's footprint is wider than it is
-  tall (unlike the zombie/skeleton, which share a hardcoded 0.6-wide profile), this adds a small width-aware overload
-  of `registerEntity`/`create` alongside the existing height-only ones, rather than changing their signatures.
-- **`AzureCortexFabric` / `AzureCortexNeoForge`**, register the entity's attributes, spawn placement (ground-only,
-  same as the other two, the crawling behavior is a pursuit-time navigation detail, not a spawn-rule concern), and
-  spawn-egg creative-tab entry.
-- **`AzureCortexClientMod` / `AzureCortexNeoForgeClientMod`**, register `SpiderRenderer::new` for the new entity
-  type (see step 5 above for why this needs no new assets).
-- **`lang/en_us.json`** and a `models/item/cortex_spider_spawn_egg.json`, the same two plain-text/JSON resource
-  entries the other two examples each have.
+No custom spider art assets are required by the bundled example.
 
 ## What to take away
 
-- The **decision layer** (goal enum, planner, most of the tree) for a wall-crawling creature isn't meaningfully
-  different from an ordinary ground-walking one.
-- The **pathfinding layer** needs `CrawlTraversalEvaluator.INSTANCE` in place of `AStarPathfinder.INSTANCE` wherever
-  climbing actually needs to happen, here, that's scoped to `HUNT_TARGET`'s chase action alone.
-- The **execution layer** is where the real work is: vanilla's `PathNavigation`/`MoveControl` can't reliably follow a
-  route across walls and ceilings, so `CrawlToDestinationAction` drives velocity directly from the computed path, and
-  `travel(Vec3)` is overridden so that velocity actually moves the entity instead of being overwritten by vanilla's
-  gravity-driven movement.
-- The **capability layer** (`CrawlCapability`, `MovementCapability`) is mechanical: delegate to `CrawlState` and
-  override only the terrain/hazard rules that differ for your creature.
-- Even branches that don't climb can still need crawler-aware validation: `INVESTIGATE` stays on the ground
-  pathfinder but swaps in a crawler-aware `standableFactory` so a wall/ceiling sighting isn't rejected as a candidate
-  before pathing to it is even attempted.
+- **Decision layer:** a crawler does not need crawler-specific goals merely because it can climb.
+- **Sensing layer:** target predicates can independently reproduce vanilla-like conditions such as nighttime hostility.
+- **Pathfinding layer:** use `CrawlTraversalEvaluator` where climbing is genuinely required, but allow a plain A* ground
+  route to win when it is better.
+- **Execution layer:** crawl and ground waypoints need different velocity handling; the current
+  `CrawlToDestinationAction` handles both and also supplies facing/step recovery.
+- **Capability layer:** `CrawlCapability` + `CrawlState` expose the synced crawl state while `MovementCapability` defines
+  terrain-specific rules.
+- **Entity integration:** the current example no longer needs the old custom `travel(Vec3)` override.
 
 ## Next
 
-- [[Wall Crawling]], full reference for every piece used above.
-- [[Ranged Example Walkthrough (Skeleton)|Ranged-Example-Walkthrough-Skeleton]] and [[Full Example Walkthrough]] —
-  the other two bundled examples this one's GOAP/tree layer mirrors.
-- [[Built-in Actions]], where `CrawlToDestinationAction` sits alongside `MoveToDestinationAction` and the rest.
-- [[Navigation and Pathfinding]], `MovementCapability`, incremental search, and how `CrawlTraversalEvaluator` relates
-  to the plain `AStarPathfinder`.
+- [[Wall Crawling]] — crawl capability, controller, orientation, and traversal reference.
+- [[Ranged Example Walkthrough (Skeleton)|Ranged-Example-Walkthrough-Skeleton]] — the ranged example whose planner/tree
+  structure this one closely mirrors.
+- [[Full Example Walkthrough]] — the basic melee/zombie integration.
+- [[Built-in Actions]] — `CrawlToDestinationAction`, `MoveToDestinationAction`, and other reusable actions.
+- [[Navigation and Pathfinding]] — A*, incremental search, traversal evaluators, partial paths, and movement capability.
